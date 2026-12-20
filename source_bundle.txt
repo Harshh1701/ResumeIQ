@@ -1,0 +1,4245 @@
+
+
+========================================
+FILE: Backend\requirements.txt
+========================================
+fastapi
+uvicorn[standard]
+python-multipart
+pypdf
+python-docx
+sqlalchemy
+pwdlib[argon2]
+PyJWT
+
+
+========================================
+FILE: Backend\app\auth.py
+========================================
+
+import os
+
+import jwt
+
+from datetime import datetime, timedelta, timezone
+
+from pwdlib import PasswordHash
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import User
+
+
+# Password hashing
+password_hash = PasswordHash.recommended()
+
+
+# JWT configuration
+SECRET_KEY = os.getenv("JWT_SECRET_KEY")
+
+if not SECRET_KEY:
+    raise RuntimeError(
+        "JWT_SECRET_KEY environment variable is not configured."
+    )
+
+ALGORITHM = "HS256"
+
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+
+
+# Token authentication
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/token")
+
+
+def hash_password(password: str) -> str:
+
+    return password_hash.hash(password)
+
+
+def verify_password(
+    plain_password: str,
+    hashed_password: str
+) -> bool:
+
+    return password_hash.verify(
+        plain_password,
+        hashed_password
+    )
+
+
+def create_access_token(user_id: int) -> str:
+
+    expiration = datetime.now(timezone.utc) + timedelta(
+        minutes=ACCESS_TOKEN_EXPIRE_MINUTES
+    )
+
+    payload = {
+        "sub": str(user_id),
+        "exp": expiration
+    }
+
+    return jwt.encode(
+        payload,
+        SECRET_KEY,
+        algorithm=ALGORITHM
+    )
+
+
+def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+):
+
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired authentication token.",
+        headers={"WWW-Authenticate": "Bearer"}
+    )
+
+    try:
+
+        payload = jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=[ALGORITHM]
+        )
+
+        user_id = int(payload.get("sub"))
+
+    except (jwt.InvalidTokenError, TypeError, ValueError):
+
+        raise credentials_error
+
+    user = db.query(User).filter(
+        User.id == user_id
+    ).first()
+
+    if user is None:
+        raise credentials_error
+
+    return user
+
+
+========================================
+FILE: Backend\app\database.py
+========================================
+
+from pathlib import Path
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+
+# Store database in the Backend folder
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+DATABASE_URL = f"sqlite:///{BASE_DIR / 'resumeiq.db'}"
+
+
+# Create database engine
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False}
+)
+
+
+# Create database sessions
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine
+)
+
+
+# Base class for database models
+Base = declarative_base()
+
+
+# Provide database session to API endpoints
+def get_db():
+    db = SessionLocal()
+
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+========================================
+FILE: Backend\app\main.py
+========================================
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from fastapi import (
+    FastAPI,
+    UploadFile,
+    File,
+    Form,
+    HTTPException,
+    Depends
+)
+
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy.orm import Session
+
+from app.database import engine, get_db, Base
+from app.models import User, AnalysisHistory
+
+from app.schemas import (
+    UserRegister,
+    UserLogin,
+    UserResponse,
+    TokenResponse
+)
+
+from app.auth import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    get_current_user
+)
+
+from app.services.resume_parser import extract_resume_text
+from app.services.matcher import calculate_match
+
+
+# Initialise database tables
+Base.metadata.create_all(bind=engine)
+
+
+app = FastAPI(
+    title="ResumeIQ API",
+    description="Resume analysis and authentication API",
+    version="1.1.0"
+)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/")
+def home():
+    return {"message": "Welcome to ResumeIQ API"}
+
+
+@app.get("/api/health")
+def health_check():
+    return {"status": "healthy"}
+
+
+# USER REGISTRATION
+@app.post("/api/register", response_model=UserResponse)
+def register_user(
+    user_data: UserRegister,
+    db: Session = Depends(get_db)
+):
+    existing_user = db.query(User).filter(
+        User.email == user_data.email.lower()
+    ).first()
+
+    if existing_user:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists."
+        )
+
+    new_user = User(
+        name=user_data.name.strip(),
+        email=user_data.email.lower(),
+        hashed_password=hash_password(user_data.password)
+    )
+
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+
+    return new_user
+
+
+# USER LOGIN
+@app.post("/api/login", response_model=TokenResponse)
+def login_user(
+    credentials: UserLogin,
+    db: Session = Depends(get_db)
+):
+    user = db.query(User).filter(
+        User.email == credentials.email.lower()
+    ).first()
+
+    if not user or not verify_password(
+        credentials.password,
+        user.hashed_password
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect email or password."
+        )
+
+    token = create_access_token(user.id)
+
+    return {
+        "access_token": token,
+        "token_type": "bearer"
+    }
+
+
+# SWAGGER LOGIN
+@app.post("/api/token", response_model=TokenResponse)
+def login_for_swagger(
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db)
+):
+    user = db.query(User).filter(
+        User.email == form_data.username.lower()
+    ).first()
+
+    if not user or not verify_password(
+        form_data.password,
+        user.hashed_password
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect email or password."
+        )
+
+    token = create_access_token(user.id)
+
+    return {
+        "access_token": token,
+        "token_type": "bearer"
+    }
+
+
+# CURRENT USER
+@app.get("/api/me", response_model=UserResponse)
+def get_profile(
+    current_user: User = Depends(get_current_user)
+):
+    return current_user
+
+
+# ANALYSE RESUME
+@app.post("/api/analyze")
+async def analyze_resume(
+    resume: UploadFile = File(...),
+    job_description: str = Form(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    filename = resume.filename or ""
+
+    extension = (
+        filename.rsplit(".", 1)[-1].lower()
+        if "." in filename else ""
+    )
+
+    if extension not in ["pdf", "docx"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF and DOCX files are supported."
+        )
+
+    file_content = await resume.read()
+
+    if len(file_content) > 5 * 1024 * 1024:
+        raise HTTPException(
+            status_code=400,
+            detail="File size must be 5 MB or less."
+        )
+
+    if not job_description.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Job description cannot be empty."
+        )
+
+    try:
+        resume_text = extract_resume_text(
+            file_content,
+            filename
+        )
+
+        analysis = calculate_match(
+            resume_text,
+            job_description
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to process resume."
+        )
+
+    # Save complete analysis
+    record = AnalysisHistory(
+        user_id=current_user.id,
+        filename=filename,
+        resume_words=len(resume_text.split()),
+
+        match_score=analysis["weighted_match_score"],
+        raw_match_score=analysis["raw_match_score"],
+
+        total_required_weight=analysis["total_required_weight"],
+        matched_weight=analysis["matched_weight"],
+
+        skill_weight_details=analysis["skill_weight_details"],
+
+        score_category=analysis.get("score_category"),
+        score_description=analysis.get("score_description"),
+
+        skill_gap_analysis=analysis.get("skill_gap_analysis", []),
+        category_performance=analysis.get("category_performance", {}),
+
+        resume_skills=analysis["resume_skills"],
+        required_skills=analysis["required_skills"],
+        matched_skills=analysis["matched_skills"],
+        missing_skills=analysis["missing_skills"],
+        extra_skills=analysis["extra_skills"],
+
+        recommendations=analysis["recommendations"]
+    )
+
+    try:
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+
+    except Exception:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save analysis."
+        )
+
+    return {
+        "message": "Analysis completed successfully!",
+        "analysis_id": record.id,
+        "filename": filename,
+        "resume_words": len(resume_text.split()),
+        "analysis": analysis
+    }
+
+
+# USER-SPECIFIC HISTORY
+@app.get("/api/history")
+def get_history(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    records = (
+        db.query(AnalysisHistory)
+        .filter(
+            AnalysisHistory.user_id == current_user.id
+        )
+        .order_by(
+            AnalysisHistory.created_at.desc()
+        )
+        .all()
+    )
+
+    return {
+        "total_analyses": len(records),
+        "history": [
+            {
+                "id": record.id,
+                "filename": record.filename,
+                "resume_words": record.resume_words,
+
+                "match_score": record.match_score,
+                "raw_match_score": record.raw_match_score,
+
+                "score_category": record.score_category,
+
+                "matched_weight": record.matched_weight,
+                "total_required_weight": record.total_required_weight,
+
+                "matched_skills": record.matched_skills,
+                "missing_skills": record.missing_skills,
+
+                "created_at": record.created_at
+            }
+            for record in records
+        ]
+    }
+
+
+# SINGLE USER-SPECIFIC ANALYSIS
+@app.get("/api/history/{analysis_id}")
+def get_single_analysis(
+    analysis_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    record = (
+        db.query(AnalysisHistory)
+        .filter(
+            AnalysisHistory.id == analysis_id,
+            AnalysisHistory.user_id == current_user.id
+        )
+        .first()
+    )
+
+    if not record:
+        raise HTTPException(
+            status_code=404,
+            detail="Analysis record not found."
+        )
+
+    return {
+        "id": record.id,
+        "filename": record.filename,
+        "resume_words": record.resume_words,
+
+        "match_score": record.match_score,
+        "raw_match_score": record.raw_match_score,
+
+        "total_required_weight": record.total_required_weight,
+        "matched_weight": record.matched_weight,
+        "skill_weight_details": record.skill_weight_details or [],
+
+        "score_category": record.score_category,
+        "score_description": record.score_description,
+
+        "skill_gap_analysis": record.skill_gap_analysis or [],
+        "category_performance": record.category_performance or {},
+
+        "resume_skills": record.resume_skills,
+        "required_skills": record.required_skills,
+        "matched_skills": record.matched_skills,
+        "missing_skills": record.missing_skills,
+        "extra_skills": record.extra_skills,
+
+        "recommendations": record.recommendations or [],
+        "created_at": record.created_at
+    }
+
+
+# DELETE SINGLE USER-SPECIFIC ANALYSIS
+@app.delete("/api/history/{analysis_id}")
+def delete_analysis(
+    analysis_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    record = (
+        db.query(AnalysisHistory)
+        .filter(
+            AnalysisHistory.id == analysis_id,
+            AnalysisHistory.user_id == current_user.id
+        )
+        .first()
+    )
+
+    if not record:
+        raise HTTPException(
+            status_code=404,
+            detail="Analysis record not found."
+        )
+
+    try:
+        db.delete(record)
+        db.commit()
+
+    except Exception:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not delete analysis."
+        )
+
+    return {
+        "message": "Analysis deleted successfully!",
+        "deleted_analysis_id": analysis_id
+    }
+
+
+========================================
+FILE: Backend\app\models.py
+========================================
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Column,
+    Integer,
+    String,
+    Float,
+    DateTime,
+    JSON,
+    ForeignKey,
+    Text
+)
+from sqlalchemy.orm import relationship
+
+from app.database import Base
+
+
+class User(Base):
+
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    name = Column(String(100), nullable=False)
+
+    email = Column(
+        String(255),
+        unique=True,
+        index=True,
+        nullable=False
+    )
+
+    hashed_password = Column(String(255), nullable=False)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False
+    )
+
+    analyses = relationship(
+        "AnalysisHistory",
+        back_populates="user"
+    )
+
+
+class AnalysisHistory(Base):
+
+    __tablename__ = "analysis_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id"),
+        nullable=True,
+        index=True
+    )
+
+    filename = Column(String, nullable=False)
+
+    resume_words = Column(Integer, nullable=False)
+
+    # Match scores
+    match_score = Column(Float, nullable=False)
+    raw_match_score = Column(Float, nullable=True)
+
+    # Weighted scoring information
+    total_required_weight = Column(Integer, nullable=True)
+    matched_weight = Column(Integer, nullable=True)
+    skill_weight_details = Column(JSON, nullable=True)
+
+    # Advanced score analytics
+    score_category = Column(String(50), nullable=True)
+    score_description = Column(Text, nullable=True)
+
+    # Skill gap and category analytics
+    skill_gap_analysis = Column(JSON, nullable=True)
+    category_performance = Column(JSON, nullable=True)
+
+    # Skill information
+    resume_skills = Column(JSON, nullable=False)
+    required_skills = Column(JSON, nullable=False)
+    matched_skills = Column(JSON, nullable=False)
+    missing_skills = Column(JSON, nullable=False)
+    extra_skills = Column(JSON, nullable=False)
+
+    # Recommendations
+    recommendations = Column(JSON, nullable=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False
+    )
+
+    user = relationship(
+        "User",
+        back_populates="analyses"
+    )
+
+
+========================================
+FILE: Backend\app\schemas.py
+========================================
+
+from pydantic import BaseModel, EmailStr, Field
+
+
+class UserRegister(BaseModel):
+
+    name: str = Field(min_length=2, max_length=100)
+
+    email: EmailStr
+
+    password: str = Field(min_length=8, max_length=128)
+
+
+class UserLogin(BaseModel):
+
+    email: EmailStr
+
+    password: str
+
+
+class UserResponse(BaseModel):
+
+    id: int
+    name: str
+    email: EmailStr
+
+
+class TokenResponse(BaseModel):
+
+    access_token: str
+
+    token_type: str = "bearer"
+
+
+========================================
+FILE: Backend\app\services\matcher.py
+========================================
+
+import re
+
+
+# ==========================================================
+# 1. SKILLS DATABASE
+# ==========================================================
+
+SKILLS_DATABASE = [
+    # Programming Languages
+    "python", "java", "javascript", "typescript",
+    "c", "c++", "c#", "go", "rust", "php",
+    "ruby", "swift", "kotlin", "r", "scala",
+
+    # Web Development
+    "html", "css", "react", "react native", "angular",
+    "vue", "node.js", "express", "next.js", "fastapi",
+    "django", "flask", "spring boot", "tailwind css",
+    "bootstrap", "jquery",
+
+    # Databases
+    "sql", "mysql", "postgresql", "mongodb", "redis",
+    "sqlite", "oracle", "microsoft sql server",
+    "firebase", "elasticsearch",
+
+    # Cloud and DevOps
+    "aws", "azure", "google cloud", "docker",
+    "kubernetes", "jenkins", "git", "github", "gitlab",
+    "ci/cd", "terraform", "linux", "bash", "nginx",
+
+    # AI and Data Science
+    "machine learning", "deep learning",
+    "artificial intelligence", "natural language processing",
+    "computer vision", "data science", "data analysis",
+    "data engineering", "pandas", "numpy", "tensorflow",
+    "pytorch", "scikit-learn", "matplotlib", "seaborn",
+    "opencv", "generative ai", "large language models",
+
+    # Data Visualisation and Office Tools
+    "power bi", "tableau", "excel", "power query",
+    "power pivot",
+
+    # APIs and Architecture
+    "rest api", "graphql", "microservices", "system design",
+    "object oriented programming", "data structures",
+    "algorithms",
+
+    # Cybersecurity and Networking
+    "cybersecurity", "networking", "ethical hacking",
+    "penetration testing", "cryptography", "network security",
+
+    # Software Development and Testing
+    "software development", "software testing",
+    "unit testing", "integration testing", "selenium",
+    "pytest", "agile", "scrum", "jira",
+
+    # Soft Skills
+    "communication", "leadership", "problem solving",
+    "teamwork", "critical thinking", "time management",
+    "adaptability", "project management",
+]
+
+
+# ==========================================================
+# 2. SKILL SYNONYMS
+# ==========================================================
+
+SKILL_SYNONYMS = {
+    "python": ["python programming"],
+
+    "javascript": ["js", "ecmascript", "javascript programming"],
+    "typescript": ["ts"],
+
+    "c++": ["cpp"],
+    "c#": ["c sharp", "c-sharp"],
+
+    "react": ["react.js", "reactjs"],
+    "react native": ["react-native", "reactnative"],
+    "node.js": ["nodejs", "node js"],
+    "express": ["express.js", "expressjs"],
+    "next.js": ["nextjs", "next js"],
+
+    "fastapi": ["fast api"],
+    "django": ["django framework"],
+
+    "postgresql": ["postgres", "postgre sql"],
+    "mongodb": ["mongo db"],
+
+    "microsoft sql server": [
+        "ms sql server", "mssql", "sql server"
+    ],
+
+    "aws": ["amazon web services"],
+    "azure": ["microsoft azure"],
+    "google cloud": ["gcp", "google cloud platform"],
+
+    "docker": ["containerisation", "containerization"],
+    "kubernetes": ["k8s"],
+
+    "git": ["version control with git"],
+
+    "machine learning": ["ml"],
+    "deep learning": ["dl"],
+    "artificial intelligence": ["ai"],
+    "natural language processing": ["nlp"],
+    "computer vision": ["cv"],
+
+    "scikit-learn": ["sklearn", "scikit learn"],
+    "tensorflow": ["tensor flow"],
+    "pytorch": ["torch"],
+
+    "power bi": ["powerbi", "microsoft power bi"],
+
+    "rest api": [
+        "restful api",
+        "restful apis",
+        "rest apis",
+        "representational state transfer",
+    ],
+
+    "graphql": ["graph ql"],
+
+    "ci/cd": [
+        "continuous integration",
+        "continuous delivery",
+        "continuous deployment",
+    ],
+
+    "object oriented programming": [
+        "oop", "object-oriented programming"
+    ],
+
+    "data structures": ["data structure", "dsa"],
+    "algorithms": ["algorithm"],
+
+    "cybersecurity": [
+        "cyber security", "information security"
+    ],
+
+    "ethical hacking": ["white hat hacking"],
+    "penetration testing": ["pen testing"],
+
+    "agile": ["agile methodology", "agile development"],
+
+    "communication": ["communication skills"],
+
+    "problem solving": [
+        "problem-solving", "problem solving skills"
+    ],
+
+    "teamwork": ["team work", "collaboration"],
+}
+
+
+# ==========================================================
+# 3. SKILL CATEGORIES AND WEIGHTS
+# ==========================================================
+
+CORE_TECHNICAL_SKILLS = {
+    "python", "java", "javascript", "typescript",
+    "c", "c++", "c#", "go", "rust",
+    "machine learning", "deep learning",
+    "artificial intelligence", "data science",
+    "data engineering", "natural language processing",
+    "computer vision", "generative ai",
+    "large language models", "system design",
+    "data structures", "algorithms",
+}
+
+TOOL_SKILLS = {
+    "git", "github", "gitlab", "docker",
+    "kubernetes", "jenkins", "terraform",
+    "linux", "bash", "nginx", "aws", "azure",
+    "google cloud", "jira", "excel", "power bi",
+    "tableau", "power query", "power pivot",
+    "selenium", "pytest",
+}
+
+SOFT_SKILLS = {
+    "communication", "leadership", "problem solving",
+    "teamwork", "critical thinking", "time management",
+    "adaptability", "project management",
+}
+
+SKILL_WEIGHTS = {}
+
+for skill in SKILLS_DATABASE:
+    if skill in CORE_TECHNICAL_SKILLS:
+        SKILL_WEIGHTS[skill] = 5
+    elif skill in TOOL_SKILLS:
+        SKILL_WEIGHTS[skill] = 3
+    elif skill in SOFT_SKILLS:
+        SKILL_WEIGHTS[skill] = 2
+    else:
+        SKILL_WEIGHTS[skill] = 4
+
+
+def get_skill_category(skill: str) -> str:
+    if skill in CORE_TECHNICAL_SKILLS:
+        return "Core Technical"
+
+    if skill in TOOL_SKILLS:
+        return "Tools and Platforms"
+
+    if skill in SOFT_SKILLS:
+        return "Soft Skills"
+
+    return "Technical Skills"
+
+
+# ==========================================================
+# 4. SKILL MATCHING
+# ==========================================================
+
+def contains_skill(text: str, skill: str) -> bool:
+    if skill == "c":
+        pattern = r"(?<!\w)c(?![\w+#])"
+    else:
+        pattern = (
+            r"(?<!\w)"
+            + re.escape(skill)
+            + r"(?!\w)"
+        )
+
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+# ==========================================================
+# 5. SKILL EXTRACTION
+# ==========================================================
+
+def extract_skills(text: str) -> list:
+    text = text.lower()
+    found_skills = []
+
+    for skill in SKILLS_DATABASE:
+
+        if contains_skill(text, skill):
+            found_skills.append(skill)
+            continue
+
+        for synonym in SKILL_SYNONYMS.get(skill, []):
+            if contains_skill(text, synonym):
+                found_skills.append(skill)
+                break
+
+    return found_skills
+
+
+# ==========================================================
+# 6. SCORE CLASSIFICATION
+# ==========================================================
+
+def classify_match_score(score: float) -> dict:
+    if score < 40:
+        return {
+            "category": "Poor",
+            "description": "Significant skill gaps exist.",
+        }
+
+    if score < 60:
+        return {
+            "category": "Average",
+            "description": "Some important job requirements are missing.",
+        }
+
+    if score < 80:
+        return {
+            "category": "Good",
+            "description": "Your resume matches many job requirements.",
+        }
+
+    return {
+        "category": "Excellent",
+        "description": "Your resume matches most weighted requirements.",
+    }
+
+
+# ==========================================================
+# 7. SKILL GAP ANALYSIS
+# ==========================================================
+
+def calculate_skill_gaps(
+    missing_skills: list,
+    total_required_weight: int
+) -> list:
+
+    skill_gaps = []
+
+    for skill in missing_skills:
+        weight = SKILL_WEIGHTS[skill]
+
+        contribution = round(
+            (weight / total_required_weight) * 100,
+            2
+        )
+
+        skill_gaps.append({
+            "skill": skill,
+            "weight": weight,
+            "category": get_skill_category(skill),
+            "priority": (
+                "High" if weight == 5
+                else "Medium" if weight == 4
+                else "Low"
+            ),
+            "score_impact": contribution,
+        })
+
+    skill_gaps.sort(
+        key=lambda item: item["weight"],
+        reverse=True
+    )
+
+    return skill_gaps
+
+
+# ==========================================================
+# 8. CATEGORY PERFORMANCE
+# ==========================================================
+
+def calculate_category_performance(skill_weight_details: list) -> list:
+    categories = {}
+
+    for detail in skill_weight_details:
+        category = get_skill_category(detail["skill"])
+
+        if category not in categories:
+            categories[category] = {
+                "category": category,
+                "total_skills": 0,
+                "matched_skills": 0,
+                "total_weight": 0,
+                "matched_weight": 0,
+            }
+
+        categories[category]["total_skills"] += 1
+        categories[category]["total_weight"] += detail["weight"]
+
+        if detail["matched"]:
+            categories[category]["matched_skills"] += 1
+            categories[category]["matched_weight"] += detail["weight"]
+
+    results = []
+
+    for category in categories.values():
+        score = (
+            category["matched_weight"] /
+            category["total_weight"] * 100
+            if category["total_weight"] > 0
+            else 0
+        )
+
+        category["match_percentage"] = round(score, 2)
+        results.append(category)
+
+    return results
+
+
+# ==========================================================
+# 9. RECOMMENDATION GENERATOR
+# ==========================================================
+
+def generate_recommendations(
+    missing_skills: list,
+    matched_skills: list,
+    weighted_score: float,
+    skill_gaps: list
+) -> list:
+
+    recommendations = []
+
+    if not missing_skills:
+        recommendations.append(
+            "Your resume contains all recognised skills "
+            "from the job description."
+        )
+    else:
+        high_priority = [
+            item["skill"]
+            for item in skill_gaps
+            if item["priority"] == "High"
+        ]
+
+        medium_priority = [
+            item["skill"]
+            for item in skill_gaps
+            if item["priority"] == "Medium"
+        ]
+
+        if high_priority:
+            recommendations.append(
+                "High-priority skills to develop: "
+                + ", ".join(high_priority)
+            )
+
+        if medium_priority:
+            recommendations.append(
+                "Other important skills to consider: "
+                + ", ".join(medium_priority)
+            )
+
+        if len(missing_skills) > 5:
+            recommendations.append(
+                "Your resume has several skill gaps. "
+                "Prioritise the most relevant skills before applying."
+            )
+
+    if weighted_score >= 80:
+        recommendations.append(
+            "Your match score is strong. Focus on presenting "
+            "relevant projects and measurable achievements."
+        )
+    elif weighted_score >= 60:
+        recommendations.append(
+            "Improve your resume by adding evidence of "
+            "relevant technical skills and project experience."
+        )
+    else:
+        recommendations.append(
+            "Consider developing the missing core skills "
+            "and building projects that demonstrate them."
+        )
+
+    if matched_skills:
+        recommendations.append(
+            "Highlight these matching skills clearly in your resume: "
+            + ", ".join(matched_skills[:5])
+        )
+
+    return recommendations
+
+
+# ==========================================================
+# 10. MAIN MATCH CALCULATION
+# ==========================================================
+
+def calculate_match(resume_text: str, job_description: str) -> dict:
+
+    resume_skills = extract_skills(resume_text)
+    required_skills = extract_skills(job_description)
+
+    if not required_skills:
+        raise ValueError(
+            "No recognised skills found in the job description."
+        )
+
+    matched_skills = [
+        skill for skill in required_skills
+        if skill in resume_skills
+    ]
+
+    missing_skills = [
+        skill for skill in required_skills
+        if skill not in resume_skills
+    ]
+
+    extra_skills = [
+        skill for skill in resume_skills
+        if skill not in required_skills
+    ]
+
+    # Weighted scoring
+    total_required_weight = sum(
+        SKILL_WEIGHTS[skill]
+        for skill in required_skills
+    )
+
+    matched_weight = sum(
+        SKILL_WEIGHTS[skill]
+        for skill in matched_skills
+    )
+
+    weighted_match_score = round(
+        matched_weight / total_required_weight * 100,
+        2
+    )
+
+    # Raw scoring
+    raw_match_score = round(
+        len(matched_skills) / len(required_skills) * 100,
+        2
+    )
+
+    # Individual skill details
+    skill_weight_details = []
+
+    for skill in required_skills:
+        skill_weight_details.append({
+            "skill": skill,
+            "weight": SKILL_WEIGHTS[skill],
+            "category": get_skill_category(skill),
+            "matched": skill in resume_skills,
+        })
+
+    # Advanced skill gap analysis
+    skill_gap_analysis = calculate_skill_gaps(
+        missing_skills,
+        total_required_weight
+    )
+
+    # Category performance
+    category_performance = calculate_category_performance(
+        skill_weight_details
+    )
+
+    # Score classification
+    score_classification = classify_match_score(
+        weighted_match_score
+    )
+
+    # Recommendations
+    recommendations = generate_recommendations(
+        missing_skills,
+        matched_skills,
+        weighted_match_score,
+        skill_gap_analysis
+    )
+
+    return {
+        # Existing fields preserved
+        "match_score": weighted_match_score,
+        "weighted_match_score": weighted_match_score,
+        "raw_match_score": raw_match_score,
+
+        "resume_skills": resume_skills,
+        "required_skills": required_skills,
+        "matched_skills": matched_skills,
+        "missing_skills": missing_skills,
+        "extra_skills": extra_skills,
+
+        "total_required_skills": len(required_skills),
+        "total_matched_skills": len(matched_skills),
+
+        "total_required_weight": total_required_weight,
+        "matched_weight": matched_weight,
+
+        "skill_weight_details": skill_weight_details,
+        "recommendations": recommendations,
+
+        # New advanced fields
+        "score_category": score_classification["category"],
+        "score_description": score_classification["description"],
+
+        "skill_gap_analysis": skill_gap_analysis,
+        "category_performance": category_performance,
+    }
+
+
+========================================
+FILE: Backend\app\services\resume_parser.py
+========================================
+
+import re
+from io import BytesIO
+
+from pypdf import PdfReader
+from docx import Document
+
+
+def clean_text(text: str) -> str:
+    """
+    Remove unnecessary whitespace and clean extracted text.
+    """
+
+    text = text.replace("\x00", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+
+    return text.strip()
+
+
+def extract_pdf_text(file_content: bytes) -> str:
+    """
+    Extract text from a PDF file.
+    """
+
+    pdf_file = BytesIO(file_content)
+    reader = PdfReader(pdf_file)
+
+    extracted_text = []
+
+    for page in reader.pages:
+        page_text = page.extract_text() or ""
+        extracted_text.append(page_text)
+
+    return "\n".join(extracted_text)
+
+
+def extract_docx_text(file_content: bytes) -> str:
+    """
+    Extract text from a DOCX file, including tables.
+    """
+
+    document = Document(BytesIO(file_content))
+
+    extracted_text = []
+
+    # Extract paragraphs
+    for paragraph in document.paragraphs:
+        if paragraph.text.strip():
+            extracted_text.append(paragraph.text)
+
+    # Extract table content
+    for table in document.tables:
+        for row in table.rows:
+            row_text = [
+                cell.text.strip()
+                for cell in row.cells
+                if cell.text.strip()
+            ]
+
+            if row_text:
+                extracted_text.append(" | ".join(row_text))
+
+    return "\n".join(extracted_text)
+
+
+def extract_resume_text(file_content: bytes, filename: str) -> str:
+    """
+    Detect file format and extract resume text.
+    """
+
+    extension = filename.rsplit(".", 1)[-1].lower()
+
+    if extension == "pdf":
+        text = extract_pdf_text(file_content)
+
+    elif extension == "docx":
+        text = extract_docx_text(file_content)
+
+    else:
+        raise ValueError("Unsupported file format.")
+
+    cleaned_text = clean_text(text)
+
+    if not cleaned_text:
+        raise ValueError(
+            "No readable text found. The PDF may be scanned or image-based."
+        )
+
+    return cleaned_text
+
+
+========================================
+FILE: Frontend\package.json
+========================================
+{
+  "name": "frontend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "oxlint",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.8",
+    "tailwindcss": "^4.3.5"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "oxlint": "^1.97.0",
+    "vite": "^8.4.3"
+  }
+}
+
+
+========================================
+FILE: Frontend\vite.config.js
+========================================
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
+
+export default defineConfig({
+  plugins: [
+    react(),
+    tailwindcss(),
+  ],
+})
+
+
+========================================
+FILE: Frontend\src\App.jsx
+========================================
+
+import {
+  Routes,
+  Route,
+  Navigate
+} from "react-router-dom";
+
+import Login from "./components/auth/Login";
+import Register from "./components/auth/Register";
+import ProtectedRoute from "./components/auth/ProtectedRoute";
+
+import { useAuth } from "./context/AuthContext";
+
+import Dashboard from "./pages/Dashboard";
+import AnalysisDetails from "./pages/AnalysisDetails";
+
+function App() {
+  const { user, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-white">
+        Loading ResumeIQ...
+      </div>
+    );
+  }
+
+  return (
+    <Routes>
+
+      {/* Home Route */}
+      <Route
+        path="/"
+        element={
+          <Navigate
+            to={user ? "/dashboard" : "/login"}
+            replace
+          />
+        }
+      />
+
+      {/* Login */}
+      <Route
+        path="/login"
+        element={
+          user
+            ? <Navigate to="/dashboard" replace />
+            : <Login />
+        }
+      />
+
+      {/* Register */}
+      <Route
+        path="/register"
+        element={
+          user
+            ? <Navigate to="/dashboard" replace />
+            : <Register />
+        }
+      />
+
+      {/* Dashboard */}
+      <Route
+        path="/dashboard"
+        element={
+          <ProtectedRoute>
+            <Dashboard />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* Analysis Details */}
+      <Route
+        path="/analysis/:id"
+        element={
+          <ProtectedRoute>
+            <AnalysisDetails />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* Unknown Routes */}
+      <Route
+        path="*"
+        element={<Navigate to="/" replace />}
+      />
+
+    </Routes>
+  );
+}
+
+export default App;
+
+
+========================================
+FILE: Frontend\src\App.css
+========================================
+.counter {
+  font-size: 16px;
+  padding: 5px 10px;
+  border-radius: 5px;
+  color: var(--accent);
+  background: var(--accent-bg);
+  border: 2px solid transparent;
+  transition: border-color 0.3s;
+  margin-bottom: 24px;
+
+  &:hover {
+    border-color: var(--accent-border);
+  }
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+.hero {
+  position: relative;
+
+  .base,
+  .framework,
+  .vite {
+    inset-inline: 0;
+    margin: 0 auto;
+  }
+
+  .base {
+    width: 170px;
+    position: relative;
+    z-index: 0;
+  }
+
+  .framework,
+  .vite {
+    position: absolute;
+  }
+
+  .framework {
+    z-index: 1;
+    top: 34px;
+    height: 28px;
+    transform: perspective(2000px) rotateZ(300deg) rotateX(44deg) rotateY(39deg)
+      scale(1.4);
+  }
+
+  .vite {
+    z-index: 0;
+    top: 107px;
+    height: 26px;
+    width: auto;
+    transform: perspective(2000px) rotateZ(300deg) rotateX(40deg) rotateY(39deg)
+      scale(0.8);
+  }
+}
+
+#center {
+  display: flex;
+  flex-direction: column;
+  gap: 25px;
+  place-content: center;
+  place-items: center;
+  flex-grow: 1;
+
+  @media (max-width: 1024px) {
+    padding: 32px 20px 24px;
+    gap: 18px;
+  }
+}
+
+#next-steps {
+  display: flex;
+  border-top: 1px solid var(--border);
+  text-align: left;
+
+  & > div {
+    flex: 1 1 0;
+    padding: 32px;
+    @media (max-width: 1024px) {
+      padding: 24px 20px;
+    }
+  }
+
+  .icon {
+    margin-bottom: 16px;
+    width: 22px;
+    height: 22px;
+  }
+
+  @media (max-width: 1024px) {
+    flex-direction: column;
+    text-align: center;
+  }
+}
+
+#docs {
+  border-right: 1px solid var(--border);
+
+  @media (max-width: 1024px) {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+}
+
+#next-steps ul {
+  list-style: none;
+  padding: 0;
+  display: flex;
+  gap: 8px;
+  margin: 32px 0 0;
+
+  .logo {
+    height: 18px;
+  }
+
+  a {
+    color: var(--text-h);
+    font-size: 16px;
+    border-radius: 6px;
+    background: var(--social-bg);
+    display: flex;
+    padding: 6px 12px;
+    align-items: center;
+    gap: 8px;
+    text-decoration: none;
+    transition: box-shadow 0.3s;
+
+    &:hover {
+      box-shadow: var(--shadow);
+    }
+    .button-icon {
+      height: 18px;
+      width: 18px;
+    }
+  }
+
+  @media (max-width: 1024px) {
+    margin-top: 20px;
+    flex-wrap: wrap;
+    justify-content: center;
+
+    li {
+      flex: 1 1 calc(50% - 8px);
+    }
+
+    a {
+      width: 100%;
+      justify-content: center;
+      box-sizing: border-box;
+    }
+  }
+}
+
+#spacer {
+  height: 88px;
+  border-top: 1px solid var(--border);
+  @media (max-width: 1024px) {
+    height: 48px;
+  }
+}
+
+.ticks {
+  position: relative;
+  width: 100%;
+
+  &::before,
+  &::after {
+    content: '';
+    position: absolute;
+    top: -4.5px;
+    border: 5px solid transparent;
+  }
+
+  &::before {
+    left: 0;
+    border-left-color: var(--border);
+  }
+  &::after {
+    right: 0;
+    border-right-color: var(--border);
+  }
+}
+
+
+========================================
+FILE: Frontend\src\index.css
+========================================
+
+@import "tailwindcss";
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  background-color: #020617;
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+
+========================================
+FILE: Frontend\src\main.jsx
+========================================
+
+import React from "react";
+import ReactDOM from "react-dom/client";
+import { BrowserRouter } from "react-router-dom";
+
+import App from "./App";
+import { AuthProvider } from "./context/AuthContext";
+
+import "./index.css";
+
+ReactDOM.createRoot(
+  document.getElementById("root")
+).render(
+  <React.StrictMode>
+    <AuthProvider>
+      <BrowserRouter>
+        <App />
+      </BrowserRouter>
+    </AuthProvider>
+  </React.StrictMode>
+);
+
+
+========================================
+FILE: Frontend\src\context\AuthContext.jsx
+========================================
+
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useState
+} from "react";
+
+import { apiRequest } from "../services/api";
+
+const AuthContext = createContext(null);
+
+export function AuthProvider({ children }) {
+  const [user, setUser] = useState(null);
+
+  const [token, setToken] = useState(
+    () => sessionStorage.getItem("resumeiq_token")
+  );
+
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    async function restoreSession() {
+      if (!token) {
+        setLoading(false);
+        return;
+      }
+
+      try {
+        const userData = await apiRequest("/api/me", {
+          token
+        });
+
+        setUser(userData);
+      } catch {
+        sessionStorage.removeItem("resumeiq_token");
+        setToken(null);
+        setUser(null);
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    restoreSession();
+  }, [token]);
+
+  async function login(email, password) {
+    const data = await apiRequest("/api/login", {
+      method: "POST",
+      body: {
+        email,
+        password
+      }
+    });
+
+    sessionStorage.setItem(
+      "resumeiq_token",
+      data.access_token
+    );
+
+    setToken(data.access_token);
+
+    try {
+      const userData = await apiRequest("/api/me", {
+        token: data.access_token
+      });
+
+      setUser(userData);
+      return userData;
+    } catch (error) {
+      sessionStorage.removeItem("resumeiq_token");
+      setToken(null);
+      setUser(null);
+      throw error;
+    }
+  }
+
+  async function register(name, email, password) {
+    await apiRequest("/api/register", {
+      method: "POST",
+      body: {
+        name,
+        email,
+        password
+      }
+    });
+
+    return login(email, password);
+  }
+
+  function logout() {
+    sessionStorage.removeItem("resumeiq_token");
+    setToken(null);
+    setUser(null);
+  }
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        token,
+        loading,
+        login,
+        register,
+        logout
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const context = useContext(AuthContext);
+
+  if (!context) {
+    throw new Error(
+      "useAuth must be used inside AuthProvider."
+    );
+  }
+
+  return context;
+}
+
+
+========================================
+FILE: Frontend\src\services\api.js
+========================================
+
+const API_BASE_URL = "http://127.0.0.1:8000";
+
+export async function apiRequest(
+  endpoint,
+  { method = "GET", body, token } = {}
+) {
+  const headers = {};
+
+  if (!(body instanceof FormData) && body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const response = await fetch(
+    `${API_BASE_URL}${endpoint}`,
+    {
+      method,
+      headers,
+      body:
+        body instanceof FormData
+          ? body
+          : body !== undefined
+            ? JSON.stringify(body)
+            : undefined
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const detail = data.detail;
+
+    const message = Array.isArray(detail)
+      ? detail.map((item) => item.msg).join(", ")
+      : detail || "Something went wrong.";
+
+    throw new Error(message);
+  }
+
+  return data;
+}
+
+
+========================================
+FILE: Frontend\src\pages\Dashboard.jsx
+========================================
+
+import { useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+
+import { useAuth } from "../context/AuthContext";
+import { apiRequest } from "../services/api";
+
+import Navbar from "../components/layout/Navbar";
+import Footer from "../components/sections/Footer";
+
+function StatCard({ title, value, description, color = "text-white" }) {
+  return (
+    <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+      <p className="text-sm text-slate-400">{title}</p>
+      <h2 className={`mt-3 text-3xl font-bold ${color}`}>
+        {value}
+      </h2>
+      <p className="mt-2 text-xs text-slate-500">{description}</p>
+    </div>
+  );
+}
+
+function Dashboard() {
+  const { user, token } = useAuth();
+
+  const [history, setHistory] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [deletingId, setDeletingId] = useState(null);
+
+  const [resume, setResume] = useState(null);
+  const [jobDescription, setJobDescription] = useState("");
+  const [analysing, setAnalysing] = useState(false);
+  const [analysisResult, setAnalysisResult] = useState(null);
+  const [uploadError, setUploadError] = useState("");
+
+  async function fetchHistory() {
+    try {
+      setLoading(true);
+      setError("");
+
+      const data = await apiRequest("/api/history", { token });
+      setHistory(data.history || []);
+    } catch (err) {
+      setError(err.message || "Failed to load analysis history.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (token) {
+      fetchHistory();
+    } else {
+      setLoading(false);
+    }
+  }, [token]);
+
+  function handleResumeChange(event) {
+    const selectedFile = event.target.files?.[0];
+
+    setUploadError("");
+    setAnalysisResult(null);
+
+    if (!selectedFile) {
+      setResume(null);
+      return;
+    }
+
+    const extension = selectedFile.name.split(".").pop().toLowerCase();
+
+    if (!["pdf", "docx"].includes(extension)) {
+      setUploadError("Only PDF and DOCX files are supported.");
+      setResume(null);
+      event.target.value = "";
+      return;
+    }
+
+    if (selectedFile.size > 5 * 1024 * 1024) {
+      setUploadError("Resume file must be 5 MB or smaller.");
+      setResume(null);
+      event.target.value = "";
+      return;
+    }
+
+    setResume(selectedFile);
+  }
+
+  async function handleAnalyse() {
+    setUploadError("");
+    setAnalysisResult(null);
+
+    if (!resume) {
+      setUploadError("Please upload your resume first.");
+      return;
+    }
+
+    if (!jobDescription.trim()) {
+      setUploadError("Please enter a job description.");
+      return;
+    }
+
+    try {
+      setAnalysing(true);
+
+      const formData = new FormData();
+      formData.append("resume", resume);
+      formData.append("job_description", jobDescription);
+
+      const data = await apiRequest("/api/analyze", {
+        method: "POST",
+        body: formData,
+        token
+      });
+
+      setAnalysisResult(data.analysis);
+
+      await fetchHistory();
+
+      setResume(null);
+      setJobDescription("");
+
+      const fileInput = document.getElementById("resume-upload");
+
+      if (fileInput) {
+        fileInput.value = "";
+      }
+    } catch (err) {
+      setUploadError(err.message || "Resume analysis failed.");
+    } finally {
+      setAnalysing(false);
+    }
+  }
+
+  async function handleDelete(analysisId) {
+    const confirmed = window.confirm(
+      "Are you sure you want to delete this analysis? This action cannot be undone."
+    );
+
+    if (!confirmed) return;
+
+    try {
+      setError("");
+      setDeletingId(analysisId);
+
+      await apiRequest(`/api/history/${analysisId}`, {
+        method: "DELETE",
+        token
+      });
+
+      setHistory((previousHistory) =>
+        previousHistory.filter((item) => item.id !== analysisId)
+      );
+    } catch (err) {
+      setError(err.message || "Failed to delete analysis.");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  // Analytics calculations
+  const analytics = useMemo(() => {
+    const sortedHistory = [...history].sort(
+      (a, b) => new Date(a.created_at) - new Date(b.created_at)
+    );
+
+    const total = sortedHistory.length;
+
+    if (total === 0) {
+      return {
+        total: 0,
+        average: 0,
+        best: 0,
+        latest: 0,
+        improvement: 0,
+        trend: [],
+        matchedSkills: [],
+        missingSkills: [],
+        topMatched: null,
+        topMissing: null
+      };
+    }
+
+    const scores = sortedHistory.map((item) =>
+      Number(item.match_score || 0)
+    );
+
+    const average =
+      scores.reduce((sum, score) => sum + score, 0) / total;
+
+    const best = Math.max(...scores);
+    const latest = scores[scores.length - 1];
+
+    const improvement =
+      total >= 2
+        ? scores[scores.length - 1] - scores[0]
+        : 0;
+
+    // Count how frequently each skill appears in matched/missing lists.
+    const matchedCounts = {};
+    const missingCounts = {};
+
+    sortedHistory.forEach((item) => {
+      (item.matched_skills || []).forEach((skill) => {
+        const normalized = skill.toLowerCase();
+        matchedCounts[normalized] = matchedCounts[normalized] || {
+          name: skill,
+          count: 0
+        };
+        matchedCounts[normalized].count += 1;
+      });
+
+      (item.missing_skills || []).forEach((skill) => {
+        const normalized = skill.toLowerCase();
+        missingCounts[normalized] = missingCounts[normalized] || {
+          name: skill,
+          count: 0
+        };
+        missingCounts[normalized].count += 1;
+      });
+    });
+
+    const matchedSkills = Object.values(matchedCounts)
+      .sort((a, b) => b.count - a.count);
+
+    const missingSkills = Object.values(missingCounts)
+      .sort((a, b) => b.count - a.count);
+
+    return {
+      total,
+      average,
+      best,
+      latest,
+      improvement,
+      trend: sortedHistory.slice(-7),
+      matchedSkills,
+      missingSkills,
+      topMatched: matchedSkills[0] || null,
+      topMissing: missingSkills[0] || null
+    };
+  }, [history]);
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-white">
+      <Navbar />
+
+      <main className="mx-auto max-w-7xl px-6 py-12">
+
+        {/* Dashboard Heading */}
+        <div className="mb-10">
+          <p className="text-blue-400">Your workspace</p>
+
+          <h1 className="mt-2 text-3xl font-bold">
+            Welcome back, {user?.name || "User"}!
+          </h1>
+
+          <p className="mt-2 text-slate-400">
+            Track your resume performance and improve your job readiness.
+          </p>
+        </div>
+
+        {/* Resume Analysis Form */}
+        <section className="mb-12 rounded-2xl border border-blue-900 bg-slate-900 p-6 sm:p-8">
+          <div className="mb-6">
+            <h2 className="text-2xl font-bold">
+              Analyse a New Resume
+            </h2>
+
+            <p className="mt-2 text-slate-400">
+              Upload your resume and compare it against a job description.
+            </p>
+          </div>
+
+          <div className="space-y-6">
+            <div>
+              <label
+                htmlFor="resume-upload"
+                className="mb-2 block font-semibold"
+              >
+                Upload Resume (PDF or DOCX)
+              </label>
+
+              <input
+                id="resume-upload"
+                type="file"
+                accept=".pdf,.docx"
+                onChange={handleResumeChange}
+                disabled={analysing}
+                className="block w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm text-slate-300 file:mr-4 file:rounded-lg file:border-0 file:bg-blue-600 file:px-4 file:py-2 file:font-semibold file:text-white hover:file:bg-blue-500"
+              />
+
+              {resume && (
+                <p className="mt-2 text-sm text-green-400">
+                  Selected: {resume.name}
+                </p>
+              )}
+
+              <p className="mt-2 text-xs text-slate-500">
+                Maximum file size: 5 MB.
+              </p>
+            </div>
+
+            <div>
+              <label
+                htmlFor="job-description"
+                className="mb-2 block font-semibold"
+              >
+                Job Description
+              </label>
+
+              <textarea
+                id="job-description"
+                rows="9"
+                value={jobDescription}
+                onChange={(event) => setJobDescription(event.target.value)}
+                disabled={analysing}
+                placeholder="Paste the complete job description here..."
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 p-4 text-white placeholder-slate-500 outline-none transition focus:border-blue-500"
+              />
+            </div>
+
+            {uploadError && (
+              <div className="rounded-lg border border-red-900 bg-red-950 p-4 text-sm text-red-300">
+                {uploadError}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleAnalyse}
+              disabled={analysing}
+              className="rounded-lg bg-blue-600 px-7 py-3 font-semibold text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {analysing ? "Analysing Resume..." : "Analyse Resume"}
+            </button>
+          </div>
+
+          {/* New Analysis Result */}
+          {analysisResult && (
+            <div className="mt-8 rounded-xl border border-green-800 bg-green-950/30 p-6">
+              <h3 className="text-xl font-bold text-green-400">
+                Analysis Completed Successfully!
+              </h3>
+
+              <div className="mt-5 grid gap-4 sm:grid-cols-2">
+                <div className="rounded-lg bg-slate-900 p-4">
+                  <p className="text-sm text-slate-400">
+                    Weighted Match Score
+                  </p>
+
+                  <p className="mt-2 text-3xl font-bold text-green-400">
+                    {Number(
+                      analysisResult.weighted_match_score ??
+                      analysisResult.match_score ?? 0
+                    ).toFixed(2)}%
+                  </p>
+                </div>
+
+                <div className="rounded-lg bg-slate-900 p-4">
+                  <p className="text-sm text-slate-400">
+                    Raw Match Score
+                  </p>
+
+                  <p className="mt-2 text-3xl font-bold text-blue-400">
+                    {Number(analysisResult.raw_match_score || 0).toFixed(2)}%
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-5">
+                <p className="mb-2 font-semibold">
+                  Matched Skills ({analysisResult.matched_skills?.length || 0})
+                </p>
+
+                <div className="flex flex-wrap gap-2">
+                  {(analysisResult.matched_skills || []).map((skill) => (
+                    <span
+                      key={skill}
+                      className="rounded-full bg-green-950 px-3 py-1 text-sm text-green-300"
+                    >
+                      {skill}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <div className="mt-5">
+                <p className="mb-2 font-semibold">
+                  Missing Skills ({analysisResult.missing_skills?.length || 0})
+                </p>
+
+                <div className="flex flex-wrap gap-2">
+                  {(analysisResult.missing_skills || []).map((skill) => (
+                    <span
+                      key={skill}
+                      className="rounded-full bg-red-950 px-3 py-1 text-sm text-red-300"
+                    >
+                      {skill}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <p className="mt-5 text-sm text-slate-400">
+                Your analysis has also been saved to Analysis History.
+              </p>
+            </div>
+          )}
+        </section>
+
+        {/* Analytics Overview */}
+        <section className="mb-12">
+          <div className="mb-6">
+            <h2 className="text-2xl font-bold">Performance Overview</h2>
+            <p className="mt-2 text-sm text-slate-400">
+              Your resume matching performance across all saved analyses.
+            </p>
+          </div>
+
+          <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
+            <StatCard
+              title="Total Analyses"
+              value={analytics.total}
+              description="Completed resume comparisons"
+            />
+
+            <StatCard
+              title="Average Match Score"
+              value={`${analytics.average.toFixed(2)}%`}
+              description="Average weighted score"
+              color="text-blue-400"
+            />
+
+            <StatCard
+              title="Best Match Score"
+              value={`${analytics.best.toFixed(2)}%`}
+              description="Your highest recorded score"
+              color="text-green-400"
+            />
+
+            <StatCard
+              title="Latest Match Score"
+              value={`${analytics.latest.toFixed(2)}%`}
+              description="Your most recent analysis"
+              color="text-purple-400"
+            />
+          </div>
+        </section>
+
+        {/* Score Trend */}
+        <section className="mb-12 rounded-2xl border border-slate-800 bg-slate-900 p-6 sm:p-8">
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div>
+              <h2 className="text-xl font-bold">Match Score Trend</h2>
+              <p className="mt-2 text-sm text-slate-400">
+                Your last seven analyses, arranged from oldest to newest.
+              </p>
+            </div>
+
+            {analytics.total >= 2 && (
+              <div className="rounded-lg bg-slate-800 px-4 py-3">
+                <p className="text-xs text-slate-400">
+                  Change from first to latest
+                </p>
+
+                <p className={`mt-1 text-xl font-bold ${
+                  analytics.improvement > 0
+                    ? "text-green-400"
+                    : analytics.improvement < 0
+                      ? "text-red-400"
+                      : "text-slate-300"
+                }`}>
+                  {analytics.improvement > 0 ? "+" : ""}
+                  {analytics.improvement.toFixed(2)} percentage points
+                </p>
+              </div>
+            )}
+          </div>
+
+          {analytics.trend.length === 0 ? (
+            <p className="mt-8 text-slate-400">
+              Complete your first analysis to see your score trend.
+            </p>
+          ) : (
+            <div className="mt-8">
+              <div className="flex h-64 items-end gap-3 border-b border-slate-700 pb-2">
+                {analytics.trend.map((item, index) => {
+                  const score = Math.min(
+                    100,
+                    Math.max(0, Number(item.match_score || 0))
+                  );
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-2"
+                    >
+                      <span className="text-xs font-semibold text-blue-300">
+                        {score.toFixed(0)}%
+                      </span>
+
+                      <div className="flex w-full flex-1 items-end justify-center">
+                        <div
+                          title={`${item.filename}: ${score.toFixed(2)}%`}
+                          className="w-full max-w-12 rounded-t-md bg-blue-500 transition-all duration-500 hover:bg-blue-400"
+                          style={{ height: `${Math.max(score, 2)}%` }}
+                        />
+                      </div>
+
+                      <span className="text-xs text-slate-500">
+                        #{index + 1}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <p className="mt-4 text-center text-xs text-slate-500">
+                Analysis sequence
+              </p>
+            </div>
+          )}
+        </section>
+
+        {/* Skill Insights */}
+        <section className="mb-12">
+          <div className="mb-6">
+            <h2 className="text-2xl font-bold">Skill Insights</h2>
+            <p className="mt-2 text-sm text-slate-400">
+              Skills that appear most often across your analysis history.
+            </p>
+          </div>
+
+          <div className="grid gap-6 lg:grid-cols-2">
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+              <h3 className="font-semibold text-green-400">
+                Frequently Matched Skills
+              </h3>
+
+              <p className="mt-2 text-sm text-slate-400">
+                Skills you successfully matched across job descriptions.
+              </p>
+
+              {analytics.matchedSkills.length === 0 ? (
+                <p className="mt-6 text-sm text-slate-500">
+                  No matched skill data available yet.
+                </p>
+              ) : (
+                <div className="mt-6 space-y-5">
+                  {analytics.matchedSkills.slice(0, 6).map((skill) => (
+                    <div key={skill.name}>
+                      <div className="mb-2 flex justify-between gap-3 text-sm">
+                        <span className="font-medium">{skill.name}</span>
+                        <span className="text-green-400">
+                          {skill.count} {skill.count === 1 ? "time" : "times"}
+                        </span>
+                      </div>
+
+                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className="h-full rounded-full bg-green-500"
+                          style={{
+                            width: `${
+                              (skill.count / analytics.total) * 100
+                            }%`
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+              <h3 className="font-semibold text-red-400">
+                Frequently Missing Skills
+              </h3>
+
+              <p className="mt-2 text-sm text-slate-400">
+                Skills that you may need to develop or highlight better.
+              </p>
+
+              {analytics.missingSkills.length === 0 ? (
+                <p className="mt-6 text-sm text-slate-500">
+                  No missing skill data available yet.
+                </p>
+              ) : (
+                <div className="mt-6 space-y-5">
+                  {analytics.missingSkills.slice(0, 6).map((skill) => (
+                    <div key={skill.name}>
+                      <div className="mb-2 flex justify-between gap-3 text-sm">
+                        <span className="font-medium">{skill.name}</span>
+                        <span className="text-red-400">
+                          {skill.count} {skill.count === 1 ? "time" : "times"}
+                        </span>
+                      </div>
+
+                      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className="h-full rounded-full bg-red-500"
+                          style={{
+                            width: `${
+                              (skill.count / analytics.total) * 100
+                            }%`
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Top Skill Insights */}
+          <div className="mt-6 grid gap-6 sm:grid-cols-2">
+            <div className="rounded-xl border border-green-900 bg-green-950/20 p-5">
+              <p className="text-sm text-green-400">Strongest recurring skill</p>
+
+              <h3 className="mt-2 text-xl font-bold">
+                {analytics.topMatched?.name || "Not available yet"}
+              </h3>
+
+              <p className="mt-2 text-sm text-slate-400">
+                {analytics.topMatched
+                  ? `Matched in ${analytics.topMatched.count} analysis results.`
+                  : "Complete more analyses to generate this insight."}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-red-900 bg-red-950/20 p-5">
+              <p className="text-sm text-red-400">Most frequently missing skill</p>
+
+              <h3 className="mt-2 text-xl font-bold">
+                {analytics.topMissing?.name || "Not available yet"}
+              </h3>
+
+              <p className="mt-2 text-sm text-slate-400">
+                {analytics.topMissing
+                  ? `Missing in ${analytics.topMissing.count} analysis results.`
+                  : "No recurring missing skills found."}
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* Analysis History */}
+        <section className="mt-12">
+          <h2 className="mb-6 text-2xl font-bold">
+            Analysis History
+          </h2>
+
+          {loading && (
+            <p className="text-slate-400">
+              Loading your analysis history...
+            </p>
+          )}
+
+          {error && (
+            <p className="mb-6 rounded-lg border border-red-900 bg-red-950 p-4 text-red-400">
+              {error}
+            </p>
+          )}
+
+          {!loading && history.length === 0 && (
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center">
+              <h3 className="text-xl font-semibold">
+                No analyses yet
+              </h3>
+
+              <p className="mt-2 text-slate-400">
+                Your completed resume analyses will appear here.
+              </p>
+            </div>
+          )}
+
+          {!loading && history.length > 0 && (
+            <div className="space-y-6">
+              {history.map((item) => {
+                const matchedSkills = item.matched_skills || [];
+                const missingSkills = item.missing_skills || [];
+                const score = Number(item.match_score || 0);
+
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-xl border border-slate-800 bg-slate-900 p-6"
+                  >
+                    <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                      <div>
+                        <h3 className="text-lg font-semibold">
+                          {item.filename}
+                        </h3>
+
+                        <p className="mt-1 text-sm text-slate-400">
+                          {new Date(item.created_at).toLocaleString()}
+                        </p>
+
+                        <p className="mt-1 text-sm text-slate-400">
+                          {item.resume_words} words
+                        </p>
+                      </div>
+
+                      <div>
+                        <p className="text-sm text-slate-400">
+                          Weighted Match Score
+                        </p>
+
+                        <p className="text-3xl font-bold text-blue-400">
+                          {score.toFixed(2)}%
+                        </p>
+
+                        <div className="mt-3 h-2 w-48 overflow-hidden rounded-full bg-slate-700">
+                          <div
+                            className="h-full rounded-full bg-blue-500 transition-all duration-700"
+                            style={{
+                              width: `${Math.min(100, Math.max(0, score))}%`
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-6 grid gap-6 md:grid-cols-2">
+                      <div>
+                        <h4 className="mb-3 font-semibold text-green-400">
+                          Matched Skills ({matchedSkills.length})
+                        </h4>
+
+                        <div className="flex flex-wrap gap-2">
+                          {matchedSkills.length > 0 ? (
+                            matchedSkills.map((skill) => (
+                              <span
+                                key={skill}
+                                className="rounded-full bg-green-950 px-3 py-1 text-sm text-green-300"
+                              >
+                                {skill}
+                              </span>
+                            ))
+                          ) : (
+                            <p className="text-sm text-slate-400">
+                              No matched skills.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
+                        <h4 className="mb-3 font-semibold text-red-400">
+                          Missing Skills ({missingSkills.length})
+                        </h4>
+
+                        <div className="flex flex-wrap gap-2">
+                          {missingSkills.length > 0 ? (
+                            missingSkills.map((skill) => (
+                              <span
+                                key={skill}
+                                className="rounded-full bg-red-950 px-3 py-1 text-sm text-red-300"
+                              >
+                                {skill}
+                              </span>
+                            ))
+                          ) : (
+                            <p className="text-sm text-slate-400">
+                              No missing skills.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-slate-800 pt-5">
+                      <Link
+                        to={`/analysis/${item.id}`}
+                        className="rounded-lg bg-blue-600 px-5 py-3 font-semibold text-white transition hover:bg-blue-500"
+                      >
+                        View Full Analysis →
+                      </Link>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(item.id)}
+                        disabled={deletingId !== null}
+                        className="rounded-lg border border-red-800 bg-red-950 px-5 py-3 font-semibold text-red-300 transition hover:bg-red-900 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {deletingId === item.id
+                          ? "Deleting..."
+                          : "Delete Analysis"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+      </main>
+
+      <Footer />
+    </div>
+  );
+}
+
+export default Dashboard;
+
+
+========================================
+FILE: Frontend\src\pages\AnalysisDetails.jsx
+========================================
+
+import { useEffect, useState } from "react";
+import { useParams, Link } from "react-router-dom";
+
+import { useAuth } from "../context/AuthContext";
+import { apiRequest } from "../services/api";
+
+import Navbar from "../components/layout/Navbar";
+import Footer from "../components/sections/Footer";
+
+function AnalysisDetails() {
+  const { id } = useParams();
+  const { token } = useAuth();
+
+  const [analysis, setAnalysis] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    async function fetchAnalysis() {
+      try {
+        setLoading(true);
+        setError("");
+
+        const data = await apiRequest(`/api/history/${id}`, {
+          token
+        });
+
+        setAnalysis(data);
+      } catch (err) {
+        setError(err.message || "Failed to load analysis.");
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    if (token && id) {
+      fetchAnalysis();
+    }
+  }, [id, token]);
+
+  const score = Number(analysis?.match_score || 0);
+  const rawScore = Number(analysis?.raw_match_score || 0);
+
+  const totalWeight = Number(
+    analysis?.total_required_weight || 0
+  );
+
+  const matchedWeight = Number(
+    analysis?.matched_weight || 0
+  );
+
+  const unmatchedWeight = Math.max(
+    0,
+    totalWeight - matchedWeight
+  );
+
+  const matchedSkills = analysis?.matched_skills || [];
+  const missingSkills = analysis?.missing_skills || [];
+  const extraSkills = analysis?.extra_skills || [];
+
+  const recommendations = analysis?.recommendations || [];
+  const skillWeightDetails = analysis?.skill_weight_details || [];
+
+  const skillGapAnalysis = analysis?.skill_gap_analysis || [];
+
+  const categoryPerformance =
+    analysis?.category_performance || {};
+
+  const scoreCategory =
+    analysis?.score_category || getScoreLabel(score);
+
+  const scoreDescription =
+    analysis?.score_description ||
+    "This score represents the weighted alignment between your resume and the job description.";
+
+  function getScoreLabel(value) {
+    if (value >= 80) return "Excellent";
+    if (value >= 60) return "Good";
+    if (value >= 40) return "Average";
+    return "Poor";
+  }
+
+  function getScoreColor(value) {
+    if (value >= 80) return "text-green-400";
+    if (value >= 60) return "text-blue-400";
+    if (value >= 40) return "text-yellow-400";
+    return "text-red-400";
+  }
+
+  function getPriorityStyle(priority) {
+    const normalized = String(priority || "").toLowerCase();
+
+    if (normalized === "high") {
+      return "bg-red-950 text-red-400 border-red-900";
+    }
+
+    if (normalized === "medium") {
+      return "bg-yellow-950 text-yellow-400 border-yellow-900";
+    }
+
+    return "bg-green-950 text-green-400 border-green-900";
+  }
+
+  const categoryEntries = Object.entries(categoryPerformance);
+
+  const sortedSkillGaps = [...skillGapAnalysis].sort((a, b) => {
+    const priorityOrder = {
+      high: 3,
+      medium: 2,
+      low: 1
+    };
+
+    const priorityA =
+      priorityOrder[String(a.priority || "").toLowerCase()] || 0;
+
+    const priorityB =
+      priorityOrder[String(b.priority || "").toLowerCase()] || 0;
+
+    if (priorityA !== priorityB) {
+      return priorityB - priorityA;
+    }
+
+    return Number(b.weight || 0) - Number(a.weight || 0);
+  });
+
+  const weightCoverage =
+    totalWeight > 0
+      ? (matchedWeight / totalWeight) * 100
+      : 0;
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-white">
+      <Navbar />
+
+      <main className="mx-auto max-w-7xl px-4 py-12 sm:px-6">
+
+        {loading && (
+          <div className="py-20 text-center text-slate-400">
+            Loading analysis details...
+          </div>
+        )}
+
+        {!loading && error && (
+          <div className="rounded-xl border border-red-900 bg-red-950 p-6 text-red-400">
+            {error}
+          </div>
+        )}
+
+        {!loading && !error && analysis && (
+          <>
+            {/* PAGE HEADING */}
+
+            <div className="mb-10">
+              <p className="text-blue-400">
+                Analysis Report
+              </p>
+
+              <h1 className="mt-2 text-3xl font-bold">
+                Detailed Resume Analysis
+              </h1>
+
+              <p className="mt-2 text-slate-400">
+                {analysis.filename}
+              </p>
+
+              <p className="mt-1 text-sm text-slate-500">
+                {new Date(analysis.created_at).toLocaleString()}
+              </p>
+            </div>
+
+            {/* OVERALL SCORE */}
+
+            <section className="rounded-2xl border border-slate-800 bg-slate-900 p-6 sm:p-8">
+
+              <div className="grid gap-8 md:grid-cols-2">
+
+                <div>
+                  <p className="text-slate-400">
+                    Weighted Match Score
+                  </p>
+
+                  <h2 className={`mt-3 text-5xl font-bold ${getScoreColor(score)}`}>
+                    {score.toFixed(2)}%
+                  </h2>
+
+                  <p className={`mt-2 font-semibold ${getScoreColor(score)}`}>
+                    {scoreCategory} Match
+                  </p>
+
+                  <p className="mt-3 text-sm leading-6 text-slate-400">
+                    {scoreDescription}
+                  </p>
+
+                  <div className="mt-6 h-3 overflow-hidden rounded-full bg-slate-700">
+                    <div
+                      className="h-full rounded-full bg-blue-500 transition-all duration-700"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, score))}%`
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <p className="text-slate-400">
+                    Raw Match Score
+                  </p>
+
+                  <h2 className="mt-3 text-5xl font-bold text-purple-400">
+                    {rawScore.toFixed(2)}%
+                  </h2>
+
+                  <p className="mt-2 text-sm text-slate-400">
+                    Unweighted percentage of required skills matched.
+                  </p>
+
+                  <div className="mt-6 h-3 overflow-hidden rounded-full bg-slate-700">
+                    <div
+                      className="h-full rounded-full bg-purple-500"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, rawScore))}%`
+                      }}
+                    />
+                  </div>
+                </div>
+
+              </div>
+
+              {/* SCORE STATISTICS */}
+
+              <div className="mt-8 grid gap-5 border-t border-slate-800 pt-6 sm:grid-cols-2 lg:grid-cols-4">
+
+                <div>
+                  <p className="text-sm text-slate-400">
+                    Required Skills
+                  </p>
+                  <p className="mt-2 text-2xl font-bold">
+                    {analysis.required_skills?.length || 0}
+                  </p>
+                </div>
+
+                <div>
+                  <p className="text-sm text-slate-400">
+                    Matched Skills
+                  </p>
+                  <p className="mt-2 text-2xl font-bold text-green-400">
+                    {matchedSkills.length}
+                  </p>
+                </div>
+
+                <div>
+                  <p className="text-sm text-slate-400">
+                    Resume Words
+                  </p>
+                  <p className="mt-2 text-2xl font-bold">
+                    {analysis.resume_words}
+                  </p>
+                </div>
+
+                <div>
+                  <p className="text-sm text-slate-400">
+                    Missing Skills
+                  </p>
+                  <p className="mt-2 text-2xl font-bold text-red-400">
+                    {missingSkills.length}
+                  </p>
+                </div>
+
+              </div>
+            </section>
+
+            {/* WEIGHTED SCORING */}
+
+            <section className="mt-10 rounded-2xl border border-blue-900 bg-slate-900 p-6 sm:p-8">
+
+              <div className="mb-6">
+                <p className="text-sm font-semibold uppercase tracking-wider text-blue-400">
+                  Scoring Intelligence
+                </p>
+
+                <h2 className="mt-2 text-2xl font-bold">
+                  Weighted Scoring Breakdown
+                </h2>
+
+                <p className="mt-2 text-sm text-slate-400">
+                  Higher-priority skills contribute more to your overall match score.
+                </p>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-3">
+
+                <div className="rounded-xl border border-slate-700 bg-slate-950 p-5">
+                  <p className="text-sm text-slate-400">
+                    Total Required Weight
+                  </p>
+                  <p className="mt-2 text-3xl font-bold">
+                    {totalWeight}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-green-900 bg-slate-950 p-5">
+                  <p className="text-sm text-slate-400">
+                    Matched Weight
+                  </p>
+                  <p className="mt-2 text-3xl font-bold text-green-400">
+                    {matchedWeight}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-red-900 bg-slate-950 p-5">
+                  <p className="text-sm text-slate-400">
+                    Unmatched Weight
+                  </p>
+                  <p className="mt-2 text-3xl font-bold text-red-400">
+                    {unmatchedWeight}
+                  </p>
+                </div>
+
+              </div>
+
+              <div className="mt-7">
+
+                <div className="mb-2 flex justify-between text-sm">
+                  <span className="text-slate-400">
+                    Weight coverage
+                  </span>
+
+                  <span className="font-semibold text-green-400">
+                    {weightCoverage.toFixed(2)}%
+                  </span>
+                </div>
+
+                <div className="h-3 overflow-hidden rounded-full bg-slate-700">
+                  <div
+                    className="h-full rounded-full bg-green-500 transition-all duration-700"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, weightCoverage))}%`
+                    }}
+                  />
+                </div>
+
+              </div>
+
+              {/* INDIVIDUAL WEIGHTS */}
+
+              <div className="mt-8">
+
+                <h3 className="mb-4 text-lg font-bold">
+                  Individual Skill Contributions
+                </h3>
+
+                {skillWeightDetails.length > 0 ? (
+                  <div className="space-y-3">
+
+                    {skillWeightDetails.map((item, index) => (
+                      <div
+                        key={`${item.skill}-${index}`}
+                        className="rounded-xl border border-slate-800 bg-slate-950 p-4"
+                      >
+
+                        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+
+                          <div>
+                            <h4 className="font-semibold capitalize">
+                              {item.skill}
+                            </h4>
+
+                            <p className="mt-1 text-sm text-slate-400">
+                              Weight: {item.weight} points
+                            </p>
+                          </div>
+
+                          <span
+                            className={`w-fit rounded-full px-3 py-1 text-xs font-semibold ${
+                              item.matched
+                                ? "bg-green-950 text-green-400"
+                                : "bg-red-950 text-red-400"
+                            }`}
+                          >
+                            {item.matched ? "MATCHED" : "MISSING"}
+                          </span>
+
+                        </div>
+
+                        <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className={`h-full rounded-full ${
+                              item.matched
+                                ? "bg-green-500"
+                                : "bg-red-500"
+                            }`}
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.max(0, (Number(item.weight || 0) / 5) * 100)
+                              )}%`
+                            }}
+                          />
+                        </div>
+
+                      </div>
+                    ))}
+
+                  </div>
+                ) : (
+                  <p className="rounded-lg bg-slate-950 p-5 text-sm text-slate-400">
+                    Weighted scoring details are unavailable for this analysis.
+                  </p>
+                )}
+
+              </div>
+
+              <div className="mt-8 rounded-xl border border-blue-900 bg-blue-950/30 p-5">
+
+                <h3 className="font-bold text-blue-300">
+                  Weighted Score Formula
+                </h3>
+
+                <p className="mt-3 text-sm leading-7 text-slate-300">
+                  (Total Weight of Matched Skills / Total Weight of Required Skills) × 100
+                </p>
+
+                <p className="mt-3 text-lg font-bold text-white">
+                  {totalWeight > 0
+                    ? `(${matchedWeight} / ${totalWeight}) × 100 = ${score.toFixed(2)}%`
+                    : "No weighted skills available."}
+                </p>
+
+              </div>
+
+            </section>
+
+            {/* SKILL GAP ANALYSIS */}
+
+            <section className="mt-10 rounded-2xl border border-red-900 bg-slate-900 p-6 sm:p-8">
+
+              <p className="text-sm font-semibold uppercase tracking-wider text-red-400">
+                Career Improvement Intelligence
+              </p>
+
+              <h2 className="mt-2 text-2xl font-bold">
+                Skill Gap Analysis
+              </h2>
+
+              <p className="mt-2 text-sm text-slate-400">
+                Missing skills ranked according to their importance in the job description.
+              </p>
+
+              {sortedSkillGaps.length > 0 ? (
+                <div className="mt-6 space-y-4">
+
+                  {sortedSkillGaps.map((item, index) => (
+                    <div
+                      key={`${item.skill}-${index}`}
+                      className="rounded-xl border border-slate-800 bg-slate-950 p-5"
+                    >
+
+                      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+
+                        <div>
+                          <h3 className="text-lg font-semibold capitalize">
+                            {item.skill}
+                          </h3>
+
+                          <p className="mt-1 text-sm text-slate-400">
+                            Category: {item.category || "Uncategorized"}
+                          </p>
+
+                          <p className="mt-1 text-sm text-slate-400">
+                            Skill weight: {item.weight ?? "N/A"}
+                          </p>
+                        </div>
+
+                        <span
+                          className={`w-fit rounded-full border px-3 py-1 text-xs font-bold uppercase ${getPriorityStyle(item.priority)}`}
+                        >
+                          {item.priority || "Low"} Priority
+                        </span>
+
+                      </div>
+
+                      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+
+                        <div className="rounded-lg bg-slate-900 p-3">
+                          <p className="text-xs text-slate-400">
+                            Potential score impact
+                          </p>
+
+                          <p className="mt-1 text-xl font-bold text-red-400">
+                            {Number(item.score_impact || 0).toFixed(2)}%
+                          </p>
+                        </div>
+
+                        <div className="rounded-lg bg-slate-900 p-3">
+                          <p className="text-xs text-slate-400">
+                            Importance weight
+                          </p>
+
+                          <p className="mt-1 text-xl font-bold text-white">
+                            {item.weight ?? 0}
+                          </p>
+                        </div>
+
+                      </div>
+
+                    </div>
+                  ))}
+
+                </div>
+              ) : (
+                <p className="mt-6 rounded-lg bg-slate-950 p-5 text-sm text-slate-400">
+                  No detailed skill-gap information is available for this analysis. Older records may not contain this data.
+                </p>
+              )}
+
+            </section>
+
+            {/* CATEGORY PERFORMANCE */}
+
+            <section className="mt-10 rounded-2xl border border-purple-900 bg-slate-900 p-6 sm:p-8">
+
+              <p className="text-sm font-semibold uppercase tracking-wider text-purple-400">
+                Skill Distribution
+              </p>
+
+              <h2 className="mt-2 text-2xl font-bold">
+                Category Performance
+              </h2>
+
+              <p className="mt-2 text-sm text-slate-400">
+                Understand how your resume performs across different skill categories.
+              </p>
+
+              {categoryEntries.length > 0 ? (
+                <div className="mt-6 grid gap-4 md:grid-cols-2">
+
+                  {categoryEntries.map(([category, data]) => {
+                    const percentage = Number(
+                      data.match_percentage || 0
+                    );
+
+                    return (
+                      <div
+                        key={category}
+                        className="rounded-xl border border-slate-800 bg-slate-950 p-5"
+                      >
+
+                        <div className="flex items-center justify-between gap-3">
+
+                          <h3 className="font-semibold capitalize">
+                            {category.replaceAll("_", " ")}
+                          </h3>
+
+                          <span className="text-lg font-bold text-purple-400">
+                            {percentage.toFixed(1)}%
+                          </span>
+
+                        </div>
+
+                        <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className="h-full rounded-full bg-purple-500 transition-all duration-700"
+                            style={{
+                              width: `${Math.min(100, Math.max(0, percentage))}%`
+                            }}
+                          />
+                        </div>
+
+                        <div className="mt-4 grid grid-cols-2 gap-3 text-sm">
+
+                          <div>
+                            <p className="text-slate-500">
+                              Required skills
+                            </p>
+                            <p className="mt-1 font-semibold">
+                              {data.required_count ?? 0}
+                            </p>
+                          </div>
+
+                          <div>
+                            <p className="text-slate-500">
+                              Matched skills
+                            </p>
+                            <p className="mt-1 font-semibold text-green-400">
+                              {data.matched_count ?? 0}
+                            </p>
+                          </div>
+
+                          <div>
+                            <p className="text-slate-500">
+                              Total weight
+                            </p>
+                            <p className="mt-1 font-semibold">
+                              {data.total_weight ?? 0}
+                            </p>
+                          </div>
+
+                          <div>
+                            <p className="text-slate-500">
+                              Matched weight
+                            </p>
+                            <p className="mt-1 font-semibold text-green-400">
+                              {data.matched_weight ?? 0}
+                            </p>
+                          </div>
+
+                        </div>
+
+                      </div>
+                    );
+                  })}
+
+                </div>
+              ) : (
+                <p className="mt-6 rounded-lg bg-slate-950 p-5 text-sm text-slate-400">
+                  Category performance is unavailable for this analysis.
+                </p>
+              )}
+
+            </section>
+
+            {/* SKILL BREAKDOWN */}
+
+            <section className="mt-10 grid gap-6 md:grid-cols-2">
+
+              <div className="rounded-xl border border-green-900 bg-slate-900 p-6">
+
+                <h2 className="mb-4 text-xl font-bold text-green-400">
+                  Matched Skills ({matchedSkills.length})
+                </h2>
+
+                <div className="flex flex-wrap gap-2">
+
+                  {matchedSkills.length > 0 ? (
+                    matchedSkills.map((skill) => (
+                      <span
+                        key={skill}
+                        className="rounded-full bg-green-950 px-3 py-2 text-sm text-green-300"
+                      >
+                        {skill}
+                      </span>
+                    ))
+                  ) : (
+                    <p className="text-sm text-slate-400">
+                      No matched skills found.
+                    </p>
+                  )}
+
+                </div>
+
+              </div>
+
+              <div className="rounded-xl border border-red-900 bg-slate-900 p-6">
+
+                <h2 className="mb-4 text-xl font-bold text-red-400">
+                  Missing Skills ({missingSkills.length})
+                </h2>
+
+                <div className="flex flex-wrap gap-2">
+
+                  {missingSkills.length > 0 ? (
+                    missingSkills.map((skill) => (
+                      <span
+                        key={skill}
+                        className="rounded-full bg-red-950 px-3 py-2 text-sm text-red-300"
+                      >
+                        {skill}
+                      </span>
+                    ))
+                  ) : (
+                    <p className="text-sm text-slate-400">
+                      No missing skills found.
+                    </p>
+                  )}
+
+                </div>
+
+              </div>
+
+              <div className="rounded-xl border border-blue-900 bg-slate-900 p-6 md:col-span-2">
+
+                <h2 className="mb-4 text-xl font-bold text-blue-400">
+                  Additional Skills ({extraSkills.length})
+                </h2>
+
+                <div className="flex flex-wrap gap-2">
+
+                  {extraSkills.length > 0 ? (
+                    extraSkills.map((skill) => (
+                      <span
+                        key={skill}
+                        className="rounded-full bg-blue-950 px-3 py-2 text-sm text-blue-300"
+                      >
+                        {skill}
+                      </span>
+                    ))
+                  ) : (
+                    <p className="text-sm text-slate-400">
+                      No additional skills found.
+                    </p>
+                  )}
+
+                </div>
+
+              </div>
+
+            </section>
+
+            {/* RECOMMENDATIONS */}
+
+            <section className="mt-10 rounded-xl border border-purple-900 bg-slate-900 p-6 sm:p-8">
+
+              <h2 className="mb-5 text-xl font-bold text-purple-400">
+                Personalized Recommendations
+              </h2>
+
+              {recommendations.length > 0 ? (
+                <ul className="space-y-3">
+
+                  {recommendations.map((recommendation, index) => (
+                    <li
+                      key={index}
+                      className="flex gap-3 text-slate-300"
+                    >
+                      <span className="text-purple-400">
+                        ✦
+                      </span>
+
+                      <span>{recommendation}</span>
+                    </li>
+                  ))}
+
+                </ul>
+              ) : (
+                <p className="text-slate-400">
+                  No recommendations available for this analysis.
+                </p>
+              )}
+
+            </section>
+
+            {/* NAVIGATION */}
+
+            <div className="mt-10">
+
+              <Link
+                to="/dashboard"
+                className="inline-block rounded-lg bg-blue-600 px-6 py-3 font-semibold text-white transition hover:bg-blue-500"
+              >
+                ← Back to Dashboard
+              </Link>
+
+            </div>
+
+          </>
+        )}
+
+      </main>
+
+      <Footer />
+    </div>
+  );
+}
+
+export default AnalysisDetails;
+
+
+========================================
+FILE: Frontend\src\components\layout\Navbar.jsx
+========================================
+
+import { useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { useAuth } from "../../context/AuthContext";
+
+function Navbar() {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  const { user, logout } = useAuth();
+  const navigate = useNavigate();
+
+  const links = [
+    { name: "Home", href: "#home" },
+    { name: "Features", href: "#features" },
+    { name: "How It Works", href: "#how-it-works" },
+  ];
+
+  function handleLogout() {
+    logout();
+    navigate("/login");
+  }
+
+  return (
+    <nav className="sticky top-0 z-50 border-b border-slate-800 bg-slate-950/95 backdrop-blur">
+      <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
+
+        <a href="#home" className="text-2xl font-bold text-white">
+          ResumeIQ<span className="text-blue-500">.</span>
+        </a>
+
+        <div className="hidden items-center gap-8 md:flex">
+          {links.map((link) => (
+            <a
+              key={link.name}
+              href={link.href}
+              className="text-sm text-slate-300 transition hover:text-blue-400"
+            >
+              {link.name}
+            </a>
+          ))}
+        </div>
+
+        <div className="hidden items-center gap-4 md:flex">
+          <span className="text-sm text-slate-300">
+            Hi, {user?.name || "User"}
+          </span>
+
+          <button
+            onClick={handleLogout}
+            className="rounded-lg border border-slate-700 px-4 py-2 text-sm font-semibold text-white hover:border-red-500 hover:text-red-400"
+          >
+            Logout
+          </button>
+        </div>
+
+        <button
+          onClick={() => setMenuOpen(!menuOpen)}
+          className="text-2xl text-white md:hidden"
+          aria-label="Toggle navigation menu"
+          aria-expanded={menuOpen}
+        >
+          {menuOpen ? "✕" : "☰"}
+        </button>
+      </div>
+
+      {menuOpen && (
+        <div className="border-t border-slate-800 px-6 py-4 md:hidden">
+          {links.map((link) => (
+            <a
+              key={link.name}
+              href={link.href}
+              onClick={() => setMenuOpen(false)}
+              className="block py-3 text-slate-300 hover:text-blue-400"
+            >
+              {link.name}
+            </a>
+          ))}
+
+          <p className="mt-3 text-sm text-slate-400">
+            Logged in as {user?.name || "User"}
+          </p>
+
+          <button
+            onClick={() => {
+              setMenuOpen(false);
+              handleLogout();
+            }}
+            className="mt-3 rounded-lg bg-red-600 px-5 py-2 text-white"
+          >
+            Logout
+          </button>
+        </div>
+      )}
+    </nav>
+  );
+}
+
+export default Navbar;
+
+
+========================================
+FILE: Frontend\src\components\auth\Login.jsx
+========================================
+
+import { useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { useAuth } from "../../context/AuthContext";
+
+function Login() {
+  const { login } = useAuth();
+  const navigate = useNavigate();
+
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    setError("");
+    setLoading(true);
+
+    try {
+      await login(email, password);
+      navigate("/dashboard");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-slate-950 px-6 py-12">
+      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-8">
+
+        <Link to="/" className="text-2xl font-bold text-white">
+          ResumeIQ<span className="text-blue-500">.</span>
+        </Link>
+
+        <h1 className="mt-8 text-3xl font-bold text-white">
+          Welcome back
+        </h1>
+
+        <p className="mt-2 text-slate-400">
+          Login to access your resume analyzer.
+        </p>
+
+        <form onSubmit={handleSubmit} className="mt-8 space-y-5">
+
+          <div>
+            <label className="mb-2 block text-sm text-slate-300">
+              Email address
+            </label>
+
+            <input
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-blue-500"
+              placeholder="you@example.com"
+            />
+          </div>
+
+          <div>
+            <label className="mb-2 block text-sm text-slate-300">
+              Password
+            </label>
+
+            <input
+              type="password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-blue-500"
+              placeholder="Your password"
+            />
+          </div>
+
+          {error && (
+            <p role="alert" className="text-sm text-red-400">
+              {error}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full rounded-lg bg-blue-600 py-3 font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+          >
+            {loading ? "Logging in..." : "Login"}
+          </button>
+
+        </form>
+
+        <p className="mt-6 text-center text-sm text-slate-400">
+          Don't have an account?{" "}
+          <Link to="/register" className="text-blue-400 hover:text-blue-300">
+            Register
+          </Link>
+        </p>
+
+      </div>
+    </div>
+  );
+}
+
+export default Login;
+
+
+========================================
+FILE: Frontend\src\components\auth\Register.jsx
+========================================
+
+import { useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { useAuth } from "../../context/AuthContext";
+
+function Register() {
+  const { register } = useAuth();
+  const navigate = useNavigate();
+
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    setError("");
+    setLoading(true);
+
+    try {
+      await register(name, email, password);
+      navigate("/dashboard");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-slate-950 px-6 py-12">
+      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-8">
+
+        <Link to="/" className="text-2xl font-bold text-white">
+          ResumeIQ<span className="text-blue-500">.</span>
+        </Link>
+
+        <h1 className="mt-8 text-3xl font-bold text-white">
+          Create your account
+        </h1>
+
+        <p className="mt-2 text-slate-400">
+          Start improving your resume today.
+        </p>
+
+        <form onSubmit={handleSubmit} className="mt-8 space-y-5">
+
+          <div>
+            <label className="mb-2 block text-sm text-slate-300">
+              Full name
+            </label>
+
+            <input
+              type="text"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-blue-500"
+              placeholder="Your name"
+            />
+          </div>
+
+          <div>
+            <label className="mb-2 block text-sm text-slate-300">
+              Email address
+            </label>
+
+            <input
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-blue-500"
+              placeholder="you@example.com"
+            />
+          </div>
+
+          <div>
+            <label className="mb-2 block text-sm text-slate-300">
+              Password
+            </label>
+
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-white outline-none focus:border-blue-500"
+              placeholder="At least 8 characters"
+            />
+          </div>
+
+          {error && (
+            <p role="alert" className="text-sm text-red-400">
+              {error}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full rounded-lg bg-blue-600 py-3 font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+          >
+            {loading ? "Creating account..." : "Create Account"}
+          </button>
+
+        </form>
+
+        <p className="mt-6 text-center text-sm text-slate-400">
+          Already have an account?{" "}
+          <Link to="/login" className="text-blue-400 hover:text-blue-300">
+            Login
+          </Link>
+        </p>
+
+      </div>
+    </div>
+  );
+}
+
+export default Register;
+
+
+========================================
+FILE: Frontend\src\components\auth\ProtectedRoute.jsx
+========================================
+
+import { Navigate } from "react-router-dom";
+import { useAuth } from "../../context/AuthContext";
+
+function ProtectedRoute({ children }) {
+  const { user, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-white">
+        Checking your session...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <Navigate to="/login" replace />;
+  }
+
+  return children;
+}
+
+export default ProtectedRoute;
+
+
+========================================
+FILE: Frontend\src\components\sections\AnalysisResults.jsx
+========================================
+
+function AnalysisResults({ result, onReset }) {
+  const analysis = result.analysis;
+
+  const score = analysis.match_score;
+
+  const getScoreLabel = () => {
+    if (score >= 80) return "Strong Match";
+    if (score >= 60) return "Good Match";
+    if (score >= 40) return "Moderate Match";
+    return "Needs Improvement";
+  };
+
+  const getScoreColor = () => {
+    if (score >= 80) return "#22c55e";
+    if (score >= 60) return "#3b82f6";
+    if (score >= 40) return "#eab308";
+    return "#ef4444";
+  };
+
+  return (
+    <section className="mt-10 space-y-6 text-left">
+
+      {/* Dashboard Header */}
+
+      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+        <div>
+          <p className="text-sm font-semibold uppercase tracking-widest text-blue-400">
+            Analysis Report
+          </p>
+
+          <h2 className="mt-2 text-3xl font-bold text-white">
+            Your Resume Insights
+          </h2>
+
+          <p className="mt-2 text-sm text-slate-400">
+            Results for {result.filename}
+          </p>
+        </div>
+
+        <button
+          onClick={onReset}
+          className="rounded-lg border border-slate-700 px-5 py-3 text-sm font-semibold text-white transition hover:border-blue-500 hover:bg-slate-800"
+        >
+          Analyze Another Resume
+        </button>
+      </div>
+
+      {/* Score Card */}
+
+      <div className="grid gap-6 md:grid-cols-2">
+
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8">
+
+          <p className="text-sm font-semibold text-slate-400">
+            OVERALL MATCH SCORE
+          </p>
+
+          <div className="mt-6 flex items-center gap-6">
+
+            <div
+              className="relative flex h-36 w-36 shrink-0 items-center justify-center rounded-full"
+              style={{
+                background: `conic-gradient(${getScoreColor()} ${score}%, #1e293b ${score}%)`
+              }}
+            >
+              <div className="flex h-28 w-28 items-center justify-center rounded-full bg-slate-900">
+                <span className="text-3xl font-bold text-white">
+                  {score}%
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <h3
+                className="text-xl font-bold"
+                style={{ color: getScoreColor() }}
+              >
+                {getScoreLabel()}
+              </h3>
+
+              <p className="mt-2 text-sm leading-6 text-slate-400">
+                {analysis.total_matched_skills} of{" "}
+                {analysis.total_required_skills} required skills found.
+              </p>
+            </div>
+
+          </div>
+        </div>
+
+        {/* Statistics */}
+
+        <div className="grid grid-cols-2 gap-4">
+
+          <div className="rounded-2xl border border-green-500/20 bg-slate-900 p-5">
+            <p className="text-sm text-slate-400">Matched Skills</p>
+            <h3 className="mt-3 text-4xl font-bold text-green-400">
+              {analysis.total_matched_skills}
+            </h3>
+          </div>
+
+          <div className="rounded-2xl border border-red-500/20 bg-slate-900 p-5">
+            <p className="text-sm text-slate-400">Missing Skills</p>
+            <h3 className="mt-3 text-4xl font-bold text-red-400">
+              {analysis.missing_skills.length}
+            </h3>
+          </div>
+
+          <div className="rounded-2xl border border-blue-500/20 bg-slate-900 p-5">
+            <p className="text-sm text-slate-400">Additional Skills</p>
+            <h3 className="mt-3 text-4xl font-bold text-blue-400">
+              {analysis.extra_skills.length}
+            </h3>
+          </div>
+
+          <div className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
+            <p className="text-sm text-slate-400">Resume Words</p>
+            <h3 className="mt-3 text-4xl font-bold text-white">
+              {result.resume_words}
+            </h3>
+          </div>
+
+        </div>
+
+      </div>
+
+      {/* Matched Skills */}
+
+      <div className="rounded-2xl border border-green-500/20 bg-slate-900 p-6">
+
+        <h3 className="text-lg font-bold text-green-400">
+          ✓ Matched Skills
+        </h3>
+
+        <p className="mt-2 text-sm text-slate-400">
+          Skills recognised in both your resume and the job description.
+        </p>
+
+        <div className="mt-5 flex flex-wrap gap-2">
+          {analysis.matched_skills.length > 0 ? (
+            analysis.matched_skills.map((skill) => (
+              <span
+                key={skill}
+                className="rounded-lg border border-green-500/20 bg-green-500/10 px-4 py-2 text-sm text-green-400"
+              >
+                {skill}
+              </span>
+            ))
+          ) : (
+            <p className="text-sm text-slate-400">
+              No matched skills detected.
+            </p>
+          )}
+        </div>
+
+      </div>
+
+      {/* Missing Skills */}
+
+      <div className="rounded-2xl border border-red-500/20 bg-slate-900 p-6">
+
+        <h3 className="text-lg font-bold text-red-400">
+          Missing Skills
+        </h3>
+
+        <p className="mt-2 text-sm text-slate-400">
+          Recognised job requirements not found in your resume.
+        </p>
+
+        <div className="mt-5 flex flex-wrap gap-2">
+          {analysis.missing_skills.length > 0 ? (
+            analysis.missing_skills.map((skill) => (
+              <span
+                key={skill}
+                className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-2 text-sm text-red-400"
+              >
+                {skill}
+              </span>
+            ))
+          ) : (
+            <p className="text-sm text-slate-400">
+              No missing skills detected.
+            </p>
+          )}
+        </div>
+
+      </div>
+
+      {/* Additional Skills */}
+
+      <div className="rounded-2xl border border-blue-500/20 bg-slate-900 p-6">
+
+        <h3 className="text-lg font-bold text-blue-400">
+          Additional Skills
+        </h3>
+
+        <p className="mt-2 text-sm text-slate-400">
+          Other recognised skills found in your resume.
+        </p>
+
+        <div className="mt-5 flex flex-wrap gap-2">
+          {analysis.extra_skills.map((skill) => (
+            <span
+              key={skill}
+              className="rounded-lg border border-blue-500/20 bg-blue-500/10 px-4 py-2 text-sm text-blue-400"
+            >
+              {skill}
+            </span>
+          ))}
+        </div>
+
+      </div>
+
+      {/* Recommendations */}
+
+      <div className="rounded-2xl border border-slate-700 bg-slate-900 p-6">
+
+        <h3 className="text-xl font-bold text-white">
+          Improvement Recommendations
+        </h3>
+
+        <p className="mt-2 text-sm text-slate-400">
+          Suggestions based on the current skill comparison.
+        </p>
+
+        <div className="mt-5 space-y-3">
+
+          {analysis.recommendations.map((recommendation, index) => (
+            <div
+              key={index}
+              className="rounded-xl border border-slate-700 bg-slate-950 p-4"
+            >
+              <p className="text-sm leading-6 text-slate-300">
+                {recommendation}
+              </p>
+            </div>
+          ))}
+
+        </div>
+
+      </div>
+
+      <p className="text-center text-xs leading-5 text-slate-500">
+        This score measures recognised skill coverage only. It does not
+        establish overall candidate suitability or verify skill proficiency.
+      </p>
+
+    </section>
+  );
+}
+
+export default AnalysisResults;
+
+
+
+========================================
+FILE: Frontend\src\components\sections\ResumeUpload.jsx
+========================================
+
+import { useState } from "react";
+
+function ResumeUpload({ file, setFile }) {
+  const [error, setError] = useState("");
+
+  function validateFile(selectedFile) {
+    if (!selectedFile) return;
+
+    const extension = selectedFile.name.split(".").pop().toLowerCase();
+
+    if (!["pdf", "docx"].includes(extension)) {
+      setError("Only PDF and DOCX files are supported.");
+      return;
+    }
+
+    if (selectedFile.size > 5 * 1024 * 1024) {
+      setError("File size must be 5 MB or less.");
+      return;
+    }
+
+    setError("");
+    setFile(selectedFile);
+  }
+
+  function handleDrop(event) {
+    event.preventDefault();
+    validateFile(event.dataTransfer.files[0]);
+  }
+
+  return (
+    <section id="features" className="bg-slate-950 px-6 py-20">
+      <div className="mx-auto max-w-3xl">
+        <div className="mb-8 text-center">
+          <p className="text-sm font-semibold uppercase tracking-widest text-blue-400">
+            Step 01
+          </p>
+
+          <h2 className="mt-3 text-3xl font-bold text-white">
+            Upload Your Resume
+          </h2>
+
+          <p className="mt-3 text-slate-400">
+            Start by uploading your existing resume.
+          </p>
+        </div>
+
+        <div
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={handleDrop}
+          className="rounded-2xl border-2 border-dashed border-slate-700 bg-slate-900 p-10 text-center transition hover:border-blue-500"
+        >
+          <div className="mb-4 text-5xl">📄</div>
+
+          <h3 className="text-lg font-semibold text-white">
+            Drag and drop your resume here
+          </h3>
+
+          <p className="mt-2 text-sm text-slate-400">
+            PDF or DOCX · Maximum size 5 MB
+          </p>
+
+          <label className="mt-6 inline-block cursor-pointer rounded-lg bg-blue-600 px-6 py-3 font-semibold text-white hover:bg-blue-700">
+            Browse Files
+
+            <input
+              type="file"
+              accept=".pdf,.docx"
+              className="hidden"
+              onChange={(event) => validateFile(event.target.files[0])}
+            />
+          </label>
+
+          {error && (
+            <p className="mt-5 text-sm text-red-400" role="alert">
+              {error}
+            </p>
+          )}
+
+          {file && (
+            <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700 bg-slate-950 p-4 text-left">
+              <div>
+                <p className="text-sm font-semibold text-green-400">
+                  ✓ Resume selected
+                </p>
+                <p className="mt-1 break-all text-sm text-slate-300">
+                  {file.name}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {(file.size / 1024 / 1024).toFixed(2)} MB
+                </p>
+              </div>
+
+              <button
+                onClick={() => {
+                  setFile(null);
+                  setError("");
+                }}
+                className="text-sm text-red-400 hover:text-red-300"
+              >
+                Remove
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export default ResumeUpload;

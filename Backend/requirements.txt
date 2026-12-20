@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+python-multipart
+pypdf
+python-docx
+sqlalchemy
+pwdlib[argon2]
+PyJWT
+python-dotenv
+email-validator
+pytest
+httpx
+psycopg[binary]
