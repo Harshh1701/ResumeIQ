@@ -4,16 +4,27 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.pytest_cache/
 
 # Environment variables and secrets
 .env
 .env.*
+!.env.example
 
-# Node.js
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Node
 node_modules/
 dist/
+npm-debug.log*
 
-# Editor and operating system
+# IDE
 .vscode/
+.idea/
+
+# OS
 .DS_Store
 Thumbs.db
