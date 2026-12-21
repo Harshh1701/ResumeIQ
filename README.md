@@ -4,10 +4,6 @@
 
 ResumeIQ is a full-stack resume analysis platform that evaluates how well a candidate's resume matches a given job description. It uses weighted skill matching to calculate compatibility scores, identify missing skills, and provide actionable recommendations to improve a candidate's profile.
 
-🔗 **Live Demo:** [Add your Vercel URL]  
-📂 **GitHub Repository:** [Add your GitHub repository URL]  
-📘 **API Documentation:** [Add your Render backend URL]/docs
-
 ---
 
 ## 🚀 Features
