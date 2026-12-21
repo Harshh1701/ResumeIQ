@@ -308,7 +308,7 @@ ResumeIQ is deployed using:
 
 ## 👨‍💻 Author
 
-**Your Name**
+**Harsh Tripathi**
 
 Student Developer | Full-Stack Development | Python | React
 
