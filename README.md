@@ -264,10 +264,9 @@ Run the tests from the Backend directory:
 
 ```bash
 python -m pytest -v
-```
-
 ---
 
+---
 ## 🌐 Deployment
 
 ResumeIQ is deployed using:
@@ -311,9 +310,7 @@ ResumeIQ is deployed using:
 **Harsh Tripathi**
 
 Student Developer | Full-Stack Development | Python | React
-
 ---
-
 ## ⭐ Support
 
 If you find this project interesting, consider giving the repository a star!
